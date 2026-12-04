@@ -48,25 +48,33 @@ FUNDING = 10**24
 """Balance the sender holds, covering the escrow of every transaction."""
 
 
-def widest_frame(sender: Address) -> Frame:
+def widest_frame(sender: Address, state_gas_limit: int) -> Frame:
     """
     Return a `SENDER` frame without data whose fields encode as wide as
-    they can without adding to the transaction's cost.
+    they can without adding to the transaction's gas.
 
     The target is explicit, and the sender, so the value carries no
     transfer cost. The value is the largest, which the frame never
     gets to check: with no execution budget it halts at its entry
-    access, so it is charged nothing beyond the per-frame cost.
+    access, so it is charged nothing beyond the per-frame cost, and
+    whatever state budget it declares goes unused and is refunded.
     """
     return Frame.sender(
         target=sender,
         value=2**256 - 1,
         gas_limit=0,
-        state_gas_limit=0,
+        state_gas_limit=state_gas_limit,
         outcome=FrameOutcome.HALT,
     )
 
 
+@pytest.mark.parametrize(
+    "state_budget",
+    [
+        pytest.param(0, id="no_state_budget"),
+        pytest.param(BLOCK_GAS_LIMIT, id="state_budget_of_block"),
+    ],
+)
 @pytest.mark.parametrize(
     "sender_kind",
     [
@@ -79,6 +87,7 @@ def test_block_of_widest_frames(
     pre: Alloc,
     fork: Fork,
     sender_kind: str,
+    state_budget: int,
 ) -> None:
     """
     Fill a block at `BLOCK_GAS_LIMIT` with as many transactions of
@@ -88,7 +97,11 @@ def test_block_of_widest_frames(
 
     A contract sender approves from its own code and carries no proof
     frame. An EOA's leading proof frame prices its data at the floor
-    and leaves one frame fewer to widen.
+    and leaves one frame fewer to widen. The widened frames together
+    declare `state_budget` of state gas, which widens their budgets
+    too: the block checks that reservation against the state gas used
+    before the transaction, which stays zero, and settlement refunds
+    it, so it limits neither the count nor the gas used.
     """
     verify_overrides: Dict[str, Any] = {}
     if sender_kind == "contract":
@@ -107,6 +120,7 @@ def test_block_of_widest_frames(
         )
 
     widened = Spec.MAX_FRAMES - len(as_sent(sender, [verify_frame()]))
+    frame_state_budget = state_budget // widened
 
     def transaction() -> Transaction:
         # The receipt's cumulative gas runs across the block, so the
@@ -115,18 +129,28 @@ def test_block_of_widest_frames(
         return Transaction(
             sender=sender,
             frames=[verify_frame()]
-            + [widest_frame(sender) for _ in range(widened)],
+            + [
+                widest_frame(sender, frame_state_budget)
+                for _ in range(widened)
+            ],
         ).resolve_frames(fork, pin_total_gas=False)
 
     first = transaction()
     assert first.frames is not None
-    # The block admits a transaction by its reservation: the intrinsic
-    # cost plus its frames' execution budgets, or the floor where that
-    # is larger.
-    reservation = fork.frame_transaction_intrinsic_cost_calculator()(
-        frames=first.frames, sender=sender
+    # The block admits a transaction per dimension. In execution, its
+    # reservation is the intrinsic cost plus its frames' budgets, or the
+    # floor where that is larger, and sets how many transactions fit.
+    intrinsic = fork.frame_transaction_intrinsic_cost_calculator()(
+        frames=first.frames,
+        sender=sender,
+        return_cost_deducted_prior_execution=True,
     )
-    count = BLOCK_GAS_LIMIT // reservation
+    floor = fork.frame_transaction_data_floor_cost_calculator()
+    execution_reservation = max(
+        intrinsic + sum(int(frame.gas_limit) for frame in first.frames),
+        floor(frames=first.frames, sender=sender),
+    )
+    count = BLOCK_GAS_LIMIT // execution_reservation
     txs = [first] + [transaction() for _ in range(count - 1)]
 
     # Every transaction settles alike, and none draws state gas, so the
@@ -137,7 +161,6 @@ def test_block_of_widest_frames(
 
     # The frames' bytes alone exceed what the floor rate lets the
     # block's gas carry as data: the widened fields are priced below it.
-    floor = fork.frame_transaction_data_floor_cost_calculator()
     floor_per_byte = floor(frames=[Frame.sender(data=b"\x00")]) - floor(
         frames=[Frame.sender()]
     )
